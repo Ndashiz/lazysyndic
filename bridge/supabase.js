@@ -85,7 +85,7 @@ export function createRest(url, serviceRoleKey) {
       // ls_timeline is optional (may not be migrated yet) — tolerate a 404-ish empty.
       select('ls_timeline', 'select=id,event_date,title,description,kind').catch(() => []),
       // Synchro bancaire : optionnelle (table absente tant que le baseline n'est pas relancé).
-      select('ls_bank_links', 'select=id,status,aspsp_name,valid_until,error,last_sync_at,last_ok_at,created_at&order=created_at.desc&limit=10').catch(() => []),
+      select('ls_bank_links', 'select=id,status,aspsp_name,valid_until,error,last_sync_at,last_ok_at,last_sync,created_at&order=created_at.desc&limit=10').catch(() => []),
       loadPeriods(),
     ]);
     const settings = settingsRows[0] || {};

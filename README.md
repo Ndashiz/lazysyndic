@@ -356,22 +356,28 @@ Code : `statement.js` (chiffres et PDF, sans DOM) ; tests :
 
 Écran **Import** › carte « Synchronisation bancaire » (syndic seulement). Au lieu de déposer un
 relevé, on connecte la banque une fois : les mouvements arrivent ensuite d'eux-mêmes, toutes les
-quelques heures, dans un **relevé à valider** par compte. Rien n'entre dans les soldes sans la
-validation du syndic, exactement comme pour un fichier déposé.
+quelques heures, et **entrent directement dans les comptes**, comme ceux d'un fichier déposé. Personne
+ne valide : le syndic les relit et les corrige quand il veut, en pratique à l'étape 1 de l'AG, carte
+« Relire les mouvements ». Seules les lignes datées d'un exercice clôturé restent de côté, la base
+les refuse.
 
 - **Connexion** : nom de la banque (tel qu'Enable Banking l'écrit), pays, type de compte →
   « Connecter la banque » → la banque demande son accord (soldes et mouvements, lecture seule) et
   ramène sur `banque.html`, qui rend la main à l'app. L'accord dure jusqu'à 180 jours selon la
   banque ; la carte et une alerte Jarvis préviennent 14 jours avant l'échéance.
-- **Rangement** : les lignes synchronisées passent par les mêmes règles, alias et détection du
-  copropriétaire qu'un import (`classifyImported`), à l'ouverture de l'app.
+- **Rangement** : le pont range les lignes avec les mêmes règles, alias et détection du
+  copropriétaire qu'un import (`bridge/classify.js`, port de `classifyImported` ;
+  `tests/classify.test.mjs` compare les deux). Une ligne non reconnue entre « à catégoriser ».
+- **Panne** : le pont interroge Enable Banking toutes les 15 minutes, sans passer par la banque. Après
+  deux échecs, une synchro ratée depuis 20 h, un accord expiré ou un pont arrêté, l'app affiche une
+  bannière sur chaque écran (`bankProblem`) ; sauf pour un pont arrêté, Jarvis sonne aussi.
 - **Comptes** : reconnus par leur IBAN (appris à l'import ou saisi dans la fiche du compte) ; un
   compte inconnu attend un choix dans la carte.
 - **Doublons** : une ligne déjà importée par fichier n'est pas recomptée (même compte, même
   montant, dates à 3 jours près, libellé le plus proche d'abord), et inversement quand un fichier
-  est déposé après une synchro. Un relevé synchronisé puis écarté ne revient pas.
-- **Rapprochement** : le solde donné par la banque sert de clôture au relevé ; la validation le
-  compare au solde calculé.
+  est déposé après une synchro. Un mouvement synchronisé puis supprimé ne revient pas.
+- **Rapprochement** : le solde donné par la banque sert de clôture au relevé ; la fiche du
+  compte le compare au solde calculé.
 - **Historique** : sous la carte, « Historique des synchros » liste les 50 dernières, avec ce qui
   les a déclenchées (automatique, à la demande, connexion, outil du VPS), le résultat (mouvements
   arrivés par compte, rien de nouveau, échec et son message), les lignes déjà connues et les soldes

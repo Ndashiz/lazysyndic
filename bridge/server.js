@@ -10,7 +10,7 @@
 import http from 'node:http';
 import crypto from 'node:crypto';
 import { createRest } from './supabase.js';
-import { buildAlerts, coproStatus } from './alerts.js';
+import { buildAlerts, bankAlerts, coproStatus } from './alerts.js';
 import { buildDashboard } from './dashboard.js';
 import { loadDotEnv, enableBankingConfig } from './env.js';
 import { createEnableBanking } from './enablebanking.js';
@@ -112,6 +112,35 @@ if (ebCfg) {
   console.log(`bank sync enabled (Enable Banking app ${ebCfg.appId.slice(0, 8)}…, every ${ebCfg.syncHours} h, mailbox polled every ${ebCfg.pollMs} ms)`);
 }
 
+async function pushToJarvis(alert) {
+  const r = await fetch(JARVIS_WEBHOOK_URL, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', 'x-lazysyndic-secret': JARVIS_WEBHOOK_SECRET },
+    body: JSON.stringify(alert),
+  });
+  if (!r.ok) console.error('webhook_failed', alert.id, r.status);
+  return r.ok;
+}
+
+// --- A dead bank link always rings in Jarvis ----------------------------------
+// Independent of POLL_MS, and without its silent first pass: a bridge restarted during an outage
+// must still say so. Jarvis keeps one alert per id, so a resend after a restart rings only once.
+if (ebCfg && JARVIS_WEBHOOK_URL && JARVIS_WEBHOOK_SECRET) {
+  const sent = new Set();
+  const watch = async () => {
+    try {
+      const links = await rest.select('ls_bank_links', 'select=id,status,aspsp_name,valid_until,error,last_sync_at,last_ok_at,last_sync,created_at&order=created_at.desc&limit=10');
+      for (const a of bankAlerts(links)) if (!sent.has(a.id) && await pushToJarvis(a)) sent.add(a.id);
+    } catch (err) {
+      console.error('bank_watch_error', err?.message || err);
+    }
+  };
+  setInterval(watch, 5 * 60 * 1000).unref();
+  watch();
+} else if (ebCfg) {
+  console.warn('bank alerts are NOT pushed to Jarvis: set JARVIS_WEBHOOK_URL and JARVIS_WEBHOOK_SECRET');
+}
+
 // --- Optional push: poll and webhook new alerts to Jarvis ---------------------
 const pollMs = Number(POLL_MS) || 0;
 if (pollMs > 0 && JARVIS_WEBHOOK_URL && JARVIS_WEBHOOK_SECRET) {
@@ -124,12 +153,7 @@ if (pollMs > 0 && JARVIS_WEBHOOK_URL && JARVIS_WEBHOOK_SECRET) {
         if (seen.has(a.id)) continue;
         seen.add(a.id);
         if (priming) continue;
-        const r = await fetch(JARVIS_WEBHOOK_URL, {
-          method: 'POST',
-          headers: { 'content-type': 'application/json', 'x-lazysyndic-secret': JARVIS_WEBHOOK_SECRET },
-          body: JSON.stringify(a),
-        });
-        if (!r.ok && r.status !== 200) console.error('webhook_failed', a.id, r.status);
+        await pushToJarvis(a);
       }
       priming = false;
     } catch (err) {

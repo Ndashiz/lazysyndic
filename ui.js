@@ -6,7 +6,7 @@
    Ce fichier gère ce que le design a ajouté autour de l'app :
    - la barre du haut : fil d'Ariane, recherche de page, notifications, profil
      (déconnexion, mode démo — remplace la pastille #sessionBar d'app.js) ;
-   - les pastilles de la navigation (relevés à valider, mouvements à catégoriser) ;
+   - les pastilles de la navigation (mouvements hors des comptes, mouvements à catégoriser) ;
    - la page de garde : bandeau « votre copropriété », derniers mouvements, fil
      de la copropriété, avancement des appels de fonds, date de la prochaine AG ;
    - l'objectif du fonds de réserve sur l'onglet Comptes → réserve.
@@ -109,8 +109,10 @@
   function alertsList(){
     if (!ready()) return [];
     const out = [];
+    const bk = typeof bankProblem === 'function' ? bankProblem() : null;
+    if (bk) out.push({ic:'landmark', t:bk.t, d:bk.d, go:'imp'});
     const drafts = (state.draftTx || []).length;
-    if (drafts) out.push({ic:'upload', t:`${plural(drafts,'mouvement')} à valider`, d:'Un relevé importé attend votre vérification.', go:'imp'});
+    if (drafts) out.push({ic:'upload', t:`${plural(drafts,'mouvement')} hors des comptes`, d:'Datés d’un exercice clôturé : à faire entrer ou à écarter.', go:'imp'});
     const unm = state.tx.filter(t => !t.high || t.high === '?').length;
     if (unm) out.push({ic:'filter', t:`${plural(unm,'mouvement')} à catégoriser`, d:'Ils comptent dans les soldes, pas encore dans la répartition.', hash:'acc?filter=unmapped'});
     ['pay','res'].forEach(a => {
@@ -297,7 +299,7 @@
   function renderNavBadges(){
     const drafts = (state.draftTx || []).length, unm = state.tx.filter(t => !t.high || t.high === '?').length;
     const b1 = $('#badgeImp'), b2 = $('#badgeAcc');
-    if (b1){ b1.textContent = drafts; b1.hidden = !drafts; b1.title = `${plural(drafts,'mouvement')} à valider`; }
+    if (b1){ b1.textContent = drafts; b1.hidden = !drafts; b1.title = `${plural(drafts,'mouvement')} hors des comptes`; }
     if (b2){ b2.textContent = unm; b2.hidden = !unm; b2.title = `${plural(unm,'mouvement')} à catégoriser`; }
     const dot = $('#tbBellDot'); if (dot) dot.hidden = !alertsList().some(x => !x.info);
   }
@@ -334,7 +336,7 @@
     if (queued) return; queued = true;
     Promise.resolve().then(() => { queued = false; try { renderShell(); } catch(e){ console.error('[ui]', e); } });
   }
-  ['renderAll','renderDashboard','renderChrome','renderNextAG','renderPendingImports','renderTx','renderTimeline',
+  ['renderAll','renderDashboard','renderChrome','renderNextAG','renderPendingImports','renderBankCard','renderTx','renderTimeline',
    'renderReminders','renderAG','applyRoleUI','applyDemoUI'].forEach(n => {
     const f = window[n]; if (typeof f !== 'function') return;
     window[n] = function(){ const r = f.apply(this, arguments); schedule(); return r; };

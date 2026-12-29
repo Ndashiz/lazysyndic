@@ -932,6 +932,7 @@ function renderTx(acct){
   }
   renderFdrWarn(acct);
   renderTxTools(acct);
+  renderAgReview();
 }
 // Barre d'outils : « Sélectionner » révèle les cases à cocher ; la corbeille n'est qu'à ce prix.
 function renderTxTools(acct){
@@ -1197,7 +1198,7 @@ function renderAcctInfo(acct){
   const why = !ex ? '' : (ex.candidates.length ? ex.candidates.map((c, i) =>
       c.kind==='extra' ? `<li>Une ligne en trop ? <b>${txLabel(c.t)}</b>, le montant exact de l'écart. <button class="lk recon-see" data-i="${i}">Voir</button></li>`
     : c.kind==='dup' ? `<li>Deux lignes identiques : <b>${txLabel(c.t)}</b>, un relevé importé deux fois ? <button class="lk recon-see" data-i="${i}">Voir</button></li>`
-    : c.kind==='draft' ? `<li>Une ligne du montant manquant attend sa validation : <b>${txLabel(c.t)}</b>. <button class="lk recon-drafts">Voir les relevés à valider</button></li>`
+    : c.kind==='draft' ? `<li>Une ligne du montant manquant est bloquée par un exercice clôturé : <b>${txLabel(c.t)}</b>. <button class="lk recon-drafts">Voir</button></li>`
     : c.kind==='trash' ? `<li>Une ligne du montant manquant est à la corbeille : <b>${txLabel(c.t)}</b>.${ed?` <button class="lk recon-restore" data-i="${i}">Restaurer</button>`:''}</li>`
     : `<li>Le solde d'ouverture du compte (${eur(c.opening)}) s'écarte de l'ouverture annoncée par le premier relevé (${eur(c.firstOpening)}), du montant de l'écart.</li>`).join('')
     : `<li>Aucune ligne isolée n'explique l'écart : plusieurs lignes manquent ou sont en trop, ou le solde d'ouverture est faux.</li>`);
@@ -1787,7 +1788,7 @@ function renderPreviewRow(t,i){
     actions=`<button class="lk del" data-act="skip" data-i="${i}">supprimer</button>`;
   }
   const orig = isDupe && t._match
-    ? `<div class="pv-orig">↳ ${t._matchBank?'déjà arrivée par la synchro bancaire':(t._matchDraft?'déjà dans un relevé en attente de validation':'déjà en mémoire')} : ${t._match.date} · ${t._match.tiers} · ${signed(t._match.amount)}</div>` : '';
+    ? `<div class="pv-orig">↳ ${t._matchBank?'déjà arrivée par la synchro bancaire':(t._matchDraft?'déjà importée, hors des comptes (exercice clôturé)':'déjà en mémoire')} : ${t._match.date} · ${t._match.tiers} · ${signed(t._match.amount)}</div>` : '';
   const ownerCell = (t.amount>0 && !t._skip && !isDupe)
     ? `<div class="cmt" style="font-style:normal;margin-top:3px"><span style="color:var(--ink-faint)">Versé par :</span> <select class="pv-owner" data-i="${i}">${ownerOptions(t.owner||'')}</select></div>` : '';
   return `<tr class="${cls}"><td>${t.date}</td><td><b>${t.tiers}</b>${ownerCell}${orig}</td>
@@ -1902,9 +1903,9 @@ async function commitImport(){
     .filter(t=>!t._skip && (!t._dupe || t._force))
     .map(t=>{ const {_dupe,_match,_matchDraft,_matchBank,_skip,_force, ...rest}=t; return rest; });
   if (!toAdd.length){ alert('Aucune transaction à importer.'); return; }
-  // Le prochain numéro doit tenir compte des relevés déjà en attente, sinon deux brouillons
-  // partagent le même `import_v` et se valident (ou se jettent) l'un l'autre. En ligne, la base
-  // fait foi : la synchro bancaire a pu ouvrir un relevé depuis le chargement de la page.
+  // Le prochain numéro doit tenir compte de toutes les lignes déjà numérotées, sinon deux relevés
+  // partagent le même `import_v`. En ligne, la base fait foi : la synchro bancaire a pu en écrire
+  // depuis le chargement de la page.
   let nextV = Math.max(state.imports[0]?.v || 0, ...draftsOf().map(t=>t.importV||0)) + 1;
   if (writeToDb()){
     try { nextV = Math.max(nextV, (await window.LS.db.maxImportV()) + 1); }
@@ -1912,10 +1913,7 @@ async function commitImport(){
   }
   const acct = importTargetAcct;
 
-  // Ce que le relevé annonce de lui-même. Mis de côté, PAS appliqué : le solde d'ouverture et la
-  // clôture de réconciliation décrivent un grand livre où les lignes sont entrées. Les appliquer
-  // dès le dépôt ferait afficher un « déséquilibre » de la valeur du relevé entier à l'écran
-  // Comptes, pendant tout le temps où il attend d'être vérifié.
+  // Ce que le relevé annonce de lui-même : confirmDraftImport l'applique une fois les lignes entrées.
   const toNorm = importMeta ? parseImportDate(importMeta.to, dateOrder) : null;
   const fromNorm = importMeta ? parseImportDate(importMeta.from, dateOrder) : null;
   const stmt = {
@@ -1928,7 +1926,7 @@ async function commitImport(){
     from: fromNorm ? fromNorm.disp : '',
   };
   const imp = {v:nextV, label:`Import ${new Date().toLocaleDateString('fr-BE')}`,
-    meta:`${toAdd.length} transaction(s) — en attente de validation`, cur:false, pending:true, stmt};
+    meta:`${toAdd.length} transaction(s)`, cur:false, pending:true, stmt};
 
   // L'IBAN → compte est une préférence apprise, pas de l'argent : la mémoriser tout de suite rend
   // le prochain dépôt du même compte plus sûr, et l'écarter n'aurait rien corrompu.
@@ -1938,7 +1936,8 @@ async function commitImport(){
 
   if (writeToDb()){
     try {
-      // Brouillon : le relevé est enregistré, mais il n'entre dans les comptes qu'une fois vérifié.
+      // En brouillon le temps d'écrire la fiche du relevé : si l'envoi s'arrête en route, rien n'est
+      // compté à moitié et settleDrafts termine à la prochaine ouverture.
       const saved = await window.LS.db.addTransactions(toAdd, {draft:true, importV:nextV});
       state.draftTx.push(...saved);
       const savedImp = await window.LS.db.addImport(imp);
@@ -1958,22 +1957,19 @@ async function commitImport(){
   const tlDesc = `${toAdd.length} transaction(s) importée(s)`+(importMeta&&(importMeta.from||importMeta.to)?` · période ${importMeta.from||'?'} → ${importMeta.to||'?'}`:'');
   resetImport();
   logTimeline({title:tlTitle, description:tlDesc, kind:'import'});
-  renderAll();
-  const nUncat = toAdd.filter(t=>!t.high || t.high==='?').length;
-  // Le rapport de réconciliation appartient à la validation, pas à l'import : tant que le relevé
-  // est en brouillon il ne compte dans aucun solde, donc le comparer à la clôture n'aurait aucun
-  // sens (il annoncerait systématiquement un déséquilibre de tout le relevé).
-  alert(
-    `✓ ${toAdd.length} transaction(s) en brouillon${demoMode?' (démo, non enregistrées en base)':` — relevé v${nextV}`}.\n\n`
-    + (nUncat ? `${nUncat} ligne(s) attendent une catégorie. ` : '')
-    + `Rien n'entre dans les comptes tant que le relevé n'est pas validé : reprenez-le à tête reposée `
-    + `dans « Relevés à valider », en haut de cet écran.`
-  );
+  const res = await confirmDraftImport(nextV);
+  if (!res) return;
+  const nUncat = res.rows.filter(t=>!t.high || t.high==='?').length;
+  let msg = `✓ ${res.rows.length} transaction(s) dans les comptes${demoMode?' (démo, non enregistrées en base)':` — relevé v${nextV}`}.`;
+  if (nUncat) msg += `\n\n${nUncat} ligne(s) attendent une catégorie (écran Comptes).`;
+  if (res.blocked) msg += `\n\n⚠ ${res.blocked} ligne(s) d'un exercice clôturé n'y entrent pas : elles restent en haut de l'écran Import.`;
+  alert(msg + importReport(res.rows));
 }
 
-/* ─── Validation d'un relevé importé ────────────────────────────────────────
-   Le relevé est en base mais hors du grand livre. On le relit, on complète les
-   catégories, puis on le valide — c'est à ce moment-là qu'il compte. */
+/* ─── Entrée d'un relevé dans les comptes ───────────────────────────────────
+   Personne ne valide plus : un relevé déposé ou synchronisé compte aussitôt, et le syndic relit ses
+   mouvements en préparant l'AG (renderAgReview). Ne restent en brouillon que les lignes datées d'un
+   exercice clôturé, que la base refuse. */
 
 /** Les brouillons d'un relevé, ou tous quand `v` est omis. */
 function draftsOf(v){
@@ -1981,7 +1977,7 @@ function draftsOf(v){
   return v===undefined ? rows : rows.filter(t=>t.importV===v);
 }
 
-/** Les relevés en attente, du plus récent au plus ancien. */
+/** Les relevés qui ont des lignes en brouillon, du plus récent au plus ancien. */
 function pendingImports(){
   const byV = new Map();
   for (const t of draftsOf()){
@@ -1995,14 +1991,11 @@ function pendingImports(){
   return [...byV.values()].sort((a,b)=>b.v-a.v);
 }
 
+/** Fait entrer un relevé dans les comptes. Renvoie {rows, blocked}, ou null si rien n'est entré. */
 async function confirmDraftImport(v){
-  if(!canWrite()){ alert('Lecture seule : seul le syndic peut valider un relevé.'); return; }
-  const rows = draftsOf(v);
-  if(!rows.length) return;
-  const lockedRow = rows.find(txLocked);
-  if(lockedRow){ showToast(`Ce relevé contient des mouvements d'un exercice clôturé (${lockedRow.date}) : rouvrez l'exercice avant de le valider, ou écartez-le.`, 'err'); return; }
-  const uncat = rows.filter(t=>!t.high || t.high==='?').length;
-  if (uncat && !confirm(`${uncat} ligne(s) n'ont pas de catégorie. Valider quand même ? Elles resteront « à trier ».`)) return;
+  if(!canWrite()) return null;
+  const all = draftsOf(v), rows = all.filter(t=>!txLocked(t)), blocked = all.length - rows.length;
+  if(!rows.length) return blocked ? {rows, blocked} : null;
 
   const rec = state.imports.find(im=>im.v===v);
   const stmt = (rec && rec.stmt) || null;
@@ -2025,25 +2018,39 @@ async function confirmDraftImport(v){
 
   if (writeToDb()){
     try {
-      await window.LS.db.confirmImport(v);
+      await window.LS.db.confirmImport(rows.map(t=>t.id));
       await window.LS.db.clearCurrentImport();
       if (rec && rec.id) await window.LS.db.updateImport(rec.id, {cur:true, pending:false, meta:`${rows.length} transaction(s)`});
       if (Object.keys(settingsPatch).length) await window.LS.db.updateSettings(settingsPatch);
     }
-    catch(e){ console.error(e); alert('Validation non enregistrée : '+(e.message||e)); return; }
+    catch(e){ console.error(e); showToast('Relevé non enregistré dans les comptes : '+escH(e.message||String(e)), 'err'); return null; }
   }
   // Le grand livre récupère les lignes telles quelles — mêmes id, aucune recréation.
+  const done = new Set(rows);
   state.tx.push(...rows);
-  state.draftTx = draftsOf().filter(t=>t.importV!==v);
+  state.draftTx = draftsOf().filter(t=>!done.has(t));
   state.imports.forEach(im=>{ im.cur = false; });
   if (rec){ rec.cur = true; rec.pending = false; rec.meta = `${rows.length} transaction(s)`; }
   saveState();
-  logTimeline({title:`Relevé v${v} validé`, description:`${rows.length} transaction(s) entrées dans les comptes`, kind:'import'});
   renderAll();
+  return {rows, blocked};
+}
 
-  // Maintenant seulement la réconciliation a un sens : les lignes comptent.
+/** Tout brouillon qui peut entrer dans les comptes y entre : un relevé d'avant la validation
+ *  automatique, ou des lignes laissées par un pont pas encore à jour. Du plus ancien au plus récent,
+ *  pour que la clôture de rapprochement soit celle du dernier relevé. */
+async function settleDrafts(){
+  if (!canWrite()) return 0;
+  await classifyBankDrafts();
+  let n = 0;
+  for (const g of pendingImports().reverse()){ const res = await confirmDraftImport(g.v); if (res) n += res.rows.length; }
+  return n;
+}
+
+/** Le rapprochement et les justifications manquantes, après l'entrée d'un relevé. */
+function importReport(rows){
+  let msg = '';
   const accts = [...new Set(rows.map(t=>t.account))];
-  let msg = `✓ Relevé v${v} validé — ${rows.length} transaction(s) dans les comptes.`;
   for (const acct of accts){
     const rs = reconStatus(acct);
     const label = acct==='res'?'compte de réserve':'compte de paiement';
@@ -2052,7 +2059,7 @@ async function confirmDraftImport(v){
       const lines = ex && ex.candidates.length ? ex.candidates.map(c =>
           c.kind==='extra' ? `une ligne en trop ? ${c.t.date} · ${c.t.tiers} · ${signed(c.t.amount)}, le montant exact de l'écart`
         : c.kind==='dup' ? `deux lignes identiques : ${c.t.date} · ${c.t.tiers} · ${signed(c.t.amount)}, un relevé importé deux fois ?`
-        : c.kind==='draft' ? `une ligne du montant manquant attend sa validation : ${c.t.date} · ${c.t.tiers}`
+        : c.kind==='draft' ? `une ligne du montant manquant est bloquée par un exercice clôturé : ${c.t.date} · ${c.t.tiers}`
         : c.kind==='trash' ? `une ligne du montant manquant est à la corbeille : ${c.t.date} · ${c.t.tiers}`
         : `le solde d'ouverture (${eur(c.opening)}) s'écarte de l'ouverture du premier relevé (${eur(c.firstOpening)})`)
         : ['aucune ligne isolée n\'explique l\'écart : plusieurs lignes manquent ou sont en trop, ou le solde d\'ouverture est faux'];
@@ -2069,28 +2076,27 @@ async function confirmDraftImport(v){
     msg += `\n\n⚑ ${needJust} sortie(s) de plus de ${FDR_RULE.minOut} € automatiquement signalée(s) : `
       + `un commentaire de justification est OBLIGATOIRE (écran Comptes › compte de réserve).`;
   }
-  alert(msg);
+  return msg;
 }
 
 async function discardDraftImport(v){
   if(!canWrite()){ alert('Lecture seule : seul le syndic peut supprimer un relevé.'); return; }
   const rows = draftsOf(v);
   if(!rows.length) return;
-  if(!confirm(`Supprimer le relevé v${v} et ses ${rows.length} ligne(s) non validées ? Le grand livre n'est pas touché.`)) return;
-  const rec = state.imports.find(im=>im.v===v);
+  if(!confirm(`Écarter ${rows.length} ligne(s) du relevé v${v}, datées d'un exercice clôturé ? Les comptes ne sont pas touchés.`)) return;
+  const rec = state.imports.find(im=>im.v===v), kept = state.tx.some(t=>t.importV===v);
   if (writeToDb()){
     try {
       await window.LS.db.discardDraftImport(v);
-      // La fiche du relevé part avec ses lignes : elle ne portait qu'un solde d'ouverture et une
-      // clôture jamais appliqués, et la laisser afficherait un relevé qui n'existe plus.
-      if (rec && rec.id) await window.LS.db.deleteImport(rec.id);
+      // La fiche du relevé ne part que s'il n'en reste aucune ligne dans les comptes.
+      if (rec && rec.id && !kept) await window.LS.db.deleteImport(rec.id);
     }
     catch(e){ console.error(e); alert('Suppression non enregistrée : '+(e.message||e)); return; }
   }
   state.draftTx = draftsOf().filter(t=>t.importV!==v);
-  state.imports = state.imports.filter(im=>im.v!==v);
+  if (!kept) state.imports = state.imports.filter(im=>im.v!==v);
   saveState();
-  logTimeline({title:`Relevé v${v} écarté`, description:`${rows.length} ligne(s) non validées supprimées`, kind:'import'});
+  logTimeline({title:`Relevé v${v} : lignes écartées`, description:`${rows.length} ligne(s) d'un exercice clôturé supprimées`, kind:'import'});
   renderAll();
 }
 
@@ -2196,104 +2202,44 @@ wireDrop(document.getElementById('drop'));
 wireDrop(document.getElementById('acctDrop'));
 
 // historique des imports
-/* Panneau « Relevés à valider » — en haut de l'écran Import, avant la zone de dépôt : ce qui
-   attend passe avant ce qu'on s'apprête à ajouter. */
-let openDraftV = null;   // relevé déplié pour vérification
-
-/** La bannière « en attente de validation » : un mouvement importé ou synchronisé ne compte dans
- *  aucun solde tant que le syndic ne l'a pas validé. On le dit en haut de chaque écran, sauf sur
- *  Import où la liste est juste là (masquée en CSS). Redessinée avec la liste des relevés en attente. */
+/* Les mouvements qui n'ont pas pu entrer dans les comptes : datés d'un exercice clôturé. Panneau en
+   haut de l'écran Import, bannière en haut des autres (masquée sur Import, en CSS). */
 function renderDraftBanner(){
   const box = document.getElementById('draftBanner'); if (!box) return;
-  const d = state.draftTx || [];
-  if (!d.length){ box.innerHTML = ''; return; }
-  const part = a => { const r = d.filter(t=>t.account===a);
-    return r.length ? `${a==='res'?'compte de réserve':'compte de paiement'} : ${r.length} (${signed(+sum(r.map(t=>+t.amount||0)).toFixed(2))})` : ''; };
-  const n = d.length, pl = n>1, ed = canWrite();
+  const n = draftsOf().length, pl = n>1;
+  if (!n || !canWrite()){ box.innerHTML = ''; return; }
   box.innerHTML = `<div class="alert" role="status"><span class="ic">⏳</span>
-    <div style="flex:1 1 220px"><b>${n} mouvement${pl?'s':''} en attente de validation</b> <span class="draft-detail">· ${['pay','res'].map(part).filter(Boolean).join(' · ')}</span>
-      <div style="font-weight:400">${pl?'Ils ne comptent':'Il ne compte'} pas encore dans les soldes ni dans les listes des comptes${ed?'':` : le syndic doit ${pl?'les':'le'} valider`}.</div></div>
-    ${ed?'<button class="btn btn-primary btn-sm" id="draftBannerGo" type="button">Vérifier et valider</button>':''}</div>`;
-  box.querySelector('#draftBannerGo')?.addEventListener('click', ()=>goToScreen('imp'));
+    <div style="flex:1 1 220px"><b>${n} mouvement${pl?'s':''} hors des comptes</b>
+      <div style="font-weight:400">${pl?'Ils sont datés':'Il est daté'} d’un exercice clôturé.</div></div>
+    <button class="btn btn-primary btn-sm" id="draftBannerGo" type="button">Voir</button></div>`;
+  box.querySelector('#draftBannerGo').onclick = ()=>goToScreen('imp');
 }
 function renderPendingImports(){
   renderDraftBanner();
   const box = document.getElementById('pendingImports');
   if (!box) return;
-  const groups = pendingImports();
-  if (!groups.length){ box.innerHTML=''; openDraftV=null; return; }
-
-  const acctLabel = a => a==='res' ? 'compte de réserve' : 'compte de paiement';
-  box.innerHTML = groups.map(g=>{
-    const open = g.v===openDraftV;
-    const accts = [...g.accounts].map(acctLabel).join(' + ');
-    const net = sum(g.rows.map(t=>t.amount));
-    // Relevé ouvert par la synchro bancaire : il grossit à chaque synchro jusqu'à sa validation.
-    const rec = state.imports.find(im=>im.v===g.v);
-    const bankStmt = rec && rec.stmt && rec.stmt.source==='bank' ? rec.stmt : null;
-    return `
+  const groups = canWrite() ? pendingImports() : [];
+  box.innerHTML = groups.map(g=>`
     <div class="card" style="margin-bottom:14px;border-color:var(--clay);background:var(--clay-soft)">
       <div class="h-row" style="align-items:flex-start">
-        <div>
-          <h2 style="margin:0">${bankStmt ? `${escH(rec.label)} · v${g.v} — à valider` : `Relevé v${g.v} — à valider`}</h2>
-          ${bankStmt && bankStmt.closing!=null ? `<div class="sub">Solde ${escH(bankStmt.aspsp||'de la banque')} au ${escH(bankStmt.asOf||'?')} : <b>${eur(bankStmt.closing)}</b> — rapproché du solde calculé à la validation.</div>` : ''}
-          <div class="sub">${g.rows.length} mouvement(s) · ${accts} · net ${signed(net)}${
-            g.uncat ? ` · <b style="color:var(--warning-ink)">${g.uncat} sans catégorie</b>` : ' · tout est catégorisé'}</div>
-          <div class="sub" style="margin-top:4px">Ces lignes ne comptent dans aucun solde tant qu'elles ne sont pas validées.</div>
-        </div>
+        <div><h2 style="margin:0">Relevé v${g.v} : ${g.rows.length} mouvement${g.rows.length>1?'s':''} hors des comptes</h2>
+          <div class="sub">Exercice clôturé. Rouvrez-le (Comptabilité › Exercices) puis faites-les entrer, ou écartez-les.</div></div>
         <div style="display:flex;gap:8px;flex-wrap:wrap">
-          <button class="btn btn-ghost dr-toggle" data-v="${g.v}">${open?'Replier':'Vérifier'}</button>
-          ${canWrite() ? `<button class="btn btn-ghost dr-discard" data-v="${g.v}" style="color:var(--coral)">Écarter</button>
-          <button class="btn btn-primary dr-confirm" data-v="${g.v}">Valider le relevé</button>` : ''}
+          <button class="btn btn-ghost dr-discard" data-v="${g.v}" style="color:var(--coral)">Écarter</button>
+          <button class="btn btn-primary dr-confirm" data-v="${g.v}">Faire entrer dans les comptes</button>
         </div>
       </div>
-      ${open ? `<div class="card" style="padding:8px 14px;margin-top:12px;background:var(--paper)">
-        <table><tr><th>Date</th><th>Tiers</th><th class="num">Montant</th><th>Catégorie</th></tr>
-        <tbody>${g.rows.map(t=>renderDraftRow(t)).join('')}</tbody></table>
-      </div>` : ''}
-    </div>`;
-  }).join('');
-
-  box.querySelectorAll('.dr-toggle').forEach(b=>b.onclick=()=>{
-    openDraftV = (+b.dataset.v===openDraftV) ? null : +b.dataset.v;
-    renderPendingImports();
+      <div class="card table-wrap" style="padding:8px 14px;margin-top:12px;background:var(--paper)">
+        <table><tr><th>Date</th><th>Tiers</th><th class="num">Montant</th></tr>
+        <tbody>${g.rows.map(t=>`<tr><td>${t.date}</td><td><b>${escH(t.tiers)}</b>${t.note?`<div class="cmt">${escH(t.note)}</div>`:''}</td><td class="num ${t.amount>=0?'pos':'neg'}">${signed(t.amount)}</td></tr>`).join('')}</tbody></table>
+      </div>
+    </div>`).join('');
+  box.querySelectorAll('.dr-confirm').forEach(b=>b.onclick=async ()=>{
+    const res = await confirmDraftImport(+b.dataset.v);
+    if (res && res.rows.length) showToast(`${res.rows.length} mouvement(s) entré(s) dans les comptes.`);
+    else if (res) showToast('Exercice toujours clôturé : rouvrez-le d’abord (Comptabilité › Exercices).', 'err');
   });
-  box.querySelectorAll('.dr-confirm').forEach(b=>b.onclick=()=>confirmDraftImport(+b.dataset.v));
   box.querySelectorAll('.dr-discard').forEach(b=>b.onclick=()=>discardDraftImport(+b.dataset.v));
-  box.querySelectorAll('.dr-cat').forEach(s=>s.onchange=()=>{
-    const t = draftsOf().find(x=>x.id===s.dataset.id); if(!t) return;
-    if(s.value==='__new__'){ const name=addCategory(prompt('Nom de la nouvelle catégorie :','')||''); if(name){ setDraftCat(t, name, ''); } renderPendingImports(); return; }
-    setDraftCat(t, s.value, '');
-  });
-  box.querySelectorAll('.dr-sub').forEach(s=>s.onchange=()=>{
-    const t = draftsOf().find(x=>x.id===s.dataset.id); if(!t) return;
-    if(s.value==='__new__'){ const name=addSubcat(t.high, prompt('Nouvelle sous-catégorie pour « '+t.high+' » :','')||''); if(name){ setDraftCat(t, t.high, name); } renderPendingImports(); return; }
-    setDraftCat(t, t.high, s.value);
-  });
-}
-
-/** Catégorise une ligne en attente : on apprend la règle et on persiste tout de suite, pour que
- *  le travail de tri survive à un rechargement même si la validation vient plus tard. */
-function setDraftCat(t, high, sub){
-  if(!canWrite()){ alert('Lecture seule : seul le syndic peut catégoriser un relevé.'); renderPendingImports(); return; }
-  t.high = high; t.sub = sub || '';
-  learnRule(t.tiers, high, t.sub);
-  if (writeToDb()) dbWrite(db=>db.updateTransaction(t.id, {high:t.high, sub:t.sub}));
-  else saveState();
-  renderPendingImports();
-}
-
-function renderDraftRow(t){
-  const uncat = !t.high || t.high==='?';
-  const cats = [...allCats().map(c=>({v:c,l:c})), {v:'?',l:'À catégoriser'}, {v:'__new__',l:'➕ Nouvelle catégorie…'}];
-  return `<tr${uncat?' style="background:var(--clay-soft)"':''}>
-    <td>${t.date}</td><td><b>${t.tiers}</b>${t.note?`<div class="cmt">${t.note}</div>`:''}</td>
-    <td class="num ${t.amount>=0?'pos':'neg'}">${signed(t.amount)}</td>
-    <td>${!canWrite()
-      ? `<span class="cat ${catClass(t.high)}">${uncat?'À catégoriser':t.high}${t.sub?` › ${t.sub}`:''}</span>`
-      : `<select class="fld dr-cat" data-id="${t.id}">${
-        cats.map(o=>`<option value="${o.v}" ${(t.high||'?')===o.v?'selected':''}>${o.l}</option>`).join('')}</select>${
-        !uncat?`<br><select class="fld dr-sub" data-id="${t.id}" style="font-size:11px;padding:3px 5px;margin-top:4px;color:var(--ink-soft)">${subcatOptions(t.high, t.sub||'')}</select>`:''}`}</td></tr>`;
 }
 
 function renderImports(){
@@ -2314,8 +2260,8 @@ function renderImports(){
    (VPS, bridge/banksync.js), seul à détenir la clé privée Enable Banking, en fait un lien
    d'autorisation ; la banque renvoie sur banque.html avec un code, que l'app dépose à son
    tour ; le pont ouvre la session puis synchronise toutes les quelques heures. Les mouvements
-   arrivent en relevé « à valider », exactement comme un fichier déposé, sans catégorie :
-   classifyBankDrafts les range ici, avec les mêmes règles qu'un import (classifyImported).
+   entrent directement dans les comptes, rangés par le pont (bridge/classify.js) avec les mêmes
+   règles qu'un fichier déposé (classifyImported ; tests/classify.test.mjs compare les deux).
    ============================================================ */
 const BANK_CB_KEY = 'ls:bankCallback';    // posé par banque.html, consommé une fois ici
 const BANK_COUNTRIES = [['FR','France'],['BE','Belgique'],['NL','Pays-Bas'],['DE','Allemagne'],['ES','Espagne'],['IT','Italie'],['LU','Luxembourg']];
@@ -2352,6 +2298,35 @@ function bankAcctRefresh(){
   const info = document.getElementById('acctInfo'), ae = document.activeElement;
   if (!info || (ae && info.contains(ae) && /^(INPUT|TEXTAREA|SELECT)$/.test(ae.tagName))) return;
   try { renderAcctInfo(curAcct); } catch(e){ console.warn('fiche du compte', e.message||e); }
+}
+
+/** Ce qui coupe l'arrivée des mouvements, ou null. Mêmes règles que bridge/alerts.js bankAlerts, plus
+ *  une que le pont ne peut pas dire de lui-même : il est arrêté (aucune tentative depuis 20 h, alors
+ *  qu'il en fait une toutes les 8 h). */
+function bankProblem(now = Date.now()){
+  if (!bankAvailable() || !bank.links) return null;
+  const L = bank.links, l = L.find(x=>x.status==='active'), stale = iso => iso && now - Date.parse(iso) > 20*3600000;
+  if (l){
+    const api = l.last_sync && l.last_sync.api;
+    if (api && api.down_since) return {t:'Enable Banking ne répond plus', d:`Depuis le ${bankWhen(api.down_since)}, plus aucun mouvement n’arrive.`};
+    if (stale(l.last_sync_at || l.created_at)) return {t:'La synchro bancaire est arrêtée', d:`Dernière tentative : ${l.last_sync_at ? bankWhen(l.last_sync_at) : 'aucune'}. Le pont du VPS ne tourne plus.`};
+    if (l.error && stale(l.last_ok_at || l.created_at)) return {t:'La synchro bancaire échoue', d:`Dernière réussite : ${l.last_ok_at ? bankWhen(l.last_ok_at) : 'aucune'}. ${l.error}`};
+    return null;
+  }
+  if (L.some(x=>['requested','auth_ready','code_received'].includes(x.status))) return null;
+  const last = L.find(x=>x.status!=='error');
+  if (last && (last.status==='expired' || (last.status==='revoked' && last.error)))
+    return {t:`La connexion à ${last.aspsp_name||'la banque'} est ${last.status==='expired'?'expirée':'coupée par la banque'}`, d:'Reconnectez la banque pour que les mouvements arrivent de nouveau.'};
+  return null;
+}
+function renderBankBanner(){
+  const box = document.getElementById('bankBanner'); if (!box) return;
+  const p = bankProblem();
+  if (!p){ box.innerHTML = ''; return; }
+  box.innerHTML = `<div class="alert" role="alert"><span class="ic">⚠</span>
+    <div style="flex:1 1 220px"><b>${escH(p.t)}</b><div style="font-weight:400">${escH(p.d)}</div></div>
+    <button class="btn btn-ghost btn-sm" type="button">Voir la synchro</button></div>`;
+  box.querySelector('button').onclick = ()=>goToScreen('imp');
 }
 
 /** Historique des synchros (ls_bank_syncs) : une ligne par passage du pont, réussi ou non. */
@@ -2400,7 +2375,7 @@ function bankRefresh(acct){
 const bankWhen = iso => { const d = new Date(iso);
   return `${d.toLocaleDateString('fr-BE', {day:'2-digit', month:'2-digit', year:'numeric'})} à ${d.toLocaleTimeString('fr-BE', {hour:'2-digit', minute:'2-digit'})}`; };
 /** La ligne « banque » de la fiche d'un compte : le solde lu à la banque, l'horodatage de la dernière
- *  synchro, l'écart avec le solde calculé expliqué par les mouvements encore à valider, et le bouton
+ *  synchro, l'écart avec le solde calculé expliqué par les mouvements bloqués (exercice clôturé), et le bouton
  *  qui force une synchro. `canSync` : syndic en ligne (le pont n'écoute que lui). */
 function bankRefreshHtml(acct, canSync = bankAvailable()){
   const r = bankRefresh(acct); if (!r) return '';
@@ -2412,7 +2387,7 @@ function bankRefreshHtml(acct, canSync = bankAvailable()){
     const rest = +(diff + dSum).toFixed(2);
     gap = Math.abs(diff) < 0.01 ? ` <span class="status success">= solde calculé</span>`
       : ` <span class="status ${Math.abs(rest)<0.01?'warning':'danger'}">Écart ${diff>0?'+':'−'}${eur(Math.abs(diff))}</span> <span class="sub">${drafts.length
-          ? `${drafts.length} mouvement${drafts.length>1?'s':''} à valider (${signed(dSum)})${Math.abs(rest)<0.01 ? ' : l’écart disparaît à la validation' : `, reste ${rest>0?'+':'−'}${eur(Math.abs(rest))} inexpliqué`} <button class="lk recon-drafts">Voir</button>`
+          ? `${drafts.length} mouvement${drafts.length>1?'s':''} hors des comptes (${signed(dSum)})${Math.abs(rest)<0.01 ? ' : tout l’écart vient de là' : `, reste ${rest>0?'+':'−'}${eur(Math.abs(rest))} inexpliqué`} <button class="lk recon-drafts">Voir</button>`
           : 'aucun mouvement en attente : une ligne manque, est en trop, ou le solde d’ouverture est à revoir'}</span>`;
   }
   const syncing = bank.busy==='sync';
@@ -2436,7 +2411,7 @@ function bankAgo(iso){
   return `le ${bankDay(iso)}`;
 }
 
-/** Les lignes synchronisées arrivent sans catégorie (high vide) : règles, alias et
+/** Un pont pas encore à jour laisse des brouillons sans catégorie (high vide) : règles, alias et
  *  copropriétaire, comme pour un relevé déposé. Persisté tout de suite. */
 async function classifyBankDrafts(){
   if (!canWrite()) return 0;
@@ -2454,7 +2429,7 @@ async function classifyBankDrafts(){
   return todo.length;
 }
 
-/** Après une connexion ou une synchro : les nouveaux brouillons sont en base, pas encore ici. */
+/** Après une connexion ou une synchro : les nouveaux mouvements sont en base, pas encore ici. */
 async function bankReloadData(){
   try {
     const fresh = await window.LS.db.loadAll();
@@ -2463,7 +2438,7 @@ async function bankReloadData(){
     if (state.owners && state.owners.length) OWNERS = state.owners;
     backfillAppliedByOwner(); syncDues();
   } catch(e){ console.error(e); showToast('Rechargement impossible : '+(e.message||e), 'err'); return; }
-  await classifyBankDrafts();
+  await settleDrafts();
   renderAll();
 }
 
@@ -2513,7 +2488,6 @@ async function bankConsumeCallback(){
 
 async function bankInit(){
   if (!bankAvailable()){ renderBankCard(); return; }
-  if (await classifyBankDrafts()) renderAll();
   await bankLoad();
   await bankConsumeCallback();
   renderBankCard();
@@ -2550,7 +2524,7 @@ async function bankSyncNow(l){
   bankWait(l.id, x=>x.last_sync_at && Date.parse(x.last_sync_at) >= Date.parse(asked) - 1000, 180000, async x=>{
     const n = Object.values((x.last_sync||{}).added||{}).reduce((a,b)=>a+b, 0);
     if (x.last_sync && x.last_sync.error) showToast('Synchro en échec : '+x.last_sync.error, 'err');
-    else showToast(n ? `${n} nouveau(x) mouvement(s) : relevé à valider dans « Importer des relevés »` : 'Synchro faite : rien de nouveau à la banque', '', 5000);
+    else showToast(n ? `${n} nouveau(x) mouvement(s) dans les comptes` : 'Synchro faite : rien de nouveau à la banque', '', 5000);
     if (n) await bankReloadData();
   });
 }
@@ -2564,13 +2538,14 @@ async function bankSetStatus(l, patch, waitFor){
 
 function renderBankCard(){
   bankAcctRefresh();
+  renderBankBanner();
   const box = document.getElementById('bankSync');
   if (!box) return;
   if (!bankAvailable()){ box.innerHTML = ''; return; }
   const wrap = (badge, body) => `<div class="card" style="margin-bottom:16px">
       <div class="h-row" style="align-items:flex-start;gap:12px">
         <div><h2 style="margin:0">Synchronisation bancaire</h2>
-          <div class="sub">Les mouvements de la banque arrivent ici d’eux-mêmes, en relevé à valider. Via Enable Banking, en lecture seule.</div></div>
+          <div class="sub">Les mouvements de la banque entrent d’eux-mêmes dans les comptes. Via Enable Banking, en lecture seule.</div></div>
         ${badge||''}
       </div>${body}</div>`;
   const badge = (txt, cls) => `<span class="badge ${cls||''}" style="${cls?'':'background:var(--muted);color:var(--ink-soft)'};white-space:nowrap">${txt}</span>`;
@@ -2754,10 +2729,52 @@ function renderAG(){
     const l=document.getElementById('agLieu'); if(l) l.value=currentAG.lieu||'';
     const ty=document.getElementById('agType'); if(ty) ty.value=currentAG.type||'Ordinaire';
     setAgStatus(currentAG.status);
-    renderAgenda(); renderPresences(); renderSeance(); agDraftNote();
+    renderAgReview(); renderAgenda(); renderPresences(); renderSeance(); agDraftNote();
     goStep(curStep);
   }
   renderAGArchive();
+}
+
+/* --- Relire les mouvements avant l'AG ---
+   Tout entre dans les comptes sans validation : c'est ici que le syndic repasse dessus. Un clic
+   ouvre la fiche du mouvement (showTxDetail), où tout se modifie. */
+let agRevPeriod='', agRevAll=null, agRevOpen=false;   // agRevAll null = pas encore choisi : « à regarder » s'il y en a
+/** Ce qui mérite un regard : libellé court, ou '' si la ligne est complète. */
+function txToReview(t){
+  return !t.high || t.high==='?' ? 'À catégoriser' : commentMissing(t) ? 'Commentaire obligatoire'
+    : t.amount>0 && t.high==='Charges' && !ownerOfTx(t) ? 'Versé par ?' : t.flag ? 'À revoir' : '';
+}
+function renderAgReview(){
+  const box=document.getElementById('agTxReview'); if(!box) return;
+  if(!currentAG || !canWrite()){ box.innerHTML=''; return; }
+  const rows=state.tx.map(t=>({t, iso:(parseDate(t.date)||{}).iso||''})).filter(x=>x.iso).sort((a,b)=>b.iso.localeCompare(a.iso));
+  const lastAg=(state.ags||[]).filter(a=>a.status==='finalisee').map(a=>parseDate(a.ag_date)).filter(Boolean).sort((a,b)=>b.iso.localeCompare(a.iso))[0];
+  const years=[...new Set(rows.map(x=>x.iso.slice(0,4)))];
+  const periods=[...(lastAg?[['ag',`Depuis la dernière AG (${lastAg.disp})`]]:[]), ...years.map(y=>[y,`Année ${y}`])];
+  if(!periods.length){ box.innerHTML=''; return; }
+  if(!periods.some(p=>p[0]===agRevPeriod)) agRevPeriod=periods[0][0];
+  const inP=rows.filter(x=>agRevPeriod==='ag' ? x.iso>lastAg.iso : x.iso.startsWith(agRevPeriod));
+  const todo=inP.filter(x=>txToReview(x.t)), all=agRevAll===null ? !todo.length : agRevAll, list=all?inP:todo;
+  box.innerHTML=`<details class="card" style="margin-bottom:16px"${agRevOpen?' open':''}>
+    <summary style="cursor:pointer"><b>Relire les mouvements</b> <span class="sub">· ${inP.length} dans la période</span>
+      ${todo.length?`<span class="status warning">${todo.length} à regarder</span>`:'<span class="status success">Tout est classé</span>'}</summary>
+    <div style="display:flex;gap:10px;flex-wrap:wrap;align-items:center;margin:14px 0 8px">
+      <select class="fld" id="agRevPeriod" aria-label="Période">${periods.map(([v,l])=>`<option value="${v}"${v===agRevPeriod?' selected':''}>${l}</option>`).join('')}</select>
+      <div class="seg"><button type="button" data-all="" class="${all?'':'on'}">À regarder (${todo.length})</button><button type="button" data-all="1" class="${all?'on':''}">Tous (${inP.length})</button></div>
+    </div>
+    <div class="table-wrap" style="max-height:420px;overflow:auto"><table><tr><th>Mouvement</th><th>Date</th><th class="num">Montant</th><th>Catégorie</th><th></th></tr>
+      ${list.map(({t},i)=>{ const why=txToReview(t), who=t.amount>0?ownerDisp(ownerOfTx(t)):''; return `<tr data-i="${i}" style="cursor:pointer">
+        <td><b>${escH(t.tiers)}</b>${why&&why!=='À catégoriser'?` <span class="status warning">${why}</span>`:''}<div class="sub">${[t.account==='res'?'Réserve':isExt(t)?'Hors comptes':'Paiement', who&&`versé par ${escH(who)}`, t.comment&&escH(t.comment)].filter(Boolean).join(' · ')}</div></td>
+        <td style="white-space:nowrap">${t.date}</td><td class="num ${t.amount>=0?'pos':'neg'}">${signed(t.amount)}</td>
+        <td>${!t.high||t.high==='?'?'<span class="status warning">À catégoriser</span>':`<span class="cat ${catClass(t.high)}">${escH(t.high)}${t.sub?' · '+escH(t.sub):''}</span>`}</td>
+        <td><button class="btn btn-ghost btn-sm" type="button">${txLocked(t)?'Voir':'Modifier'}</button></td></tr>`; }).join('') || `<tr><td colspan="5" class="sub" style="padding:16px">${all?'Aucun mouvement sur cette période.':'Rien à regarder sur cette période.'}</td></tr>`}
+    </table></div></details>`;
+  box.querySelector('details').ontoggle=e=>{ agRevOpen=e.target.open; };
+  const sel=box.querySelector('#agRevPeriod');
+  sel.onchange=()=>{ agRevPeriod=sel.value; renderAgReview(); };
+  box.oninput=e=>e.stopPropagation();   // l'étape 1 prend toute saisie pour une modification de l'ordre du jour
+  box.querySelectorAll('.seg button').forEach(b=>b.onclick=()=>{ agRevAll=!!b.dataset.all; renderAgReview(); });
+  box.querySelectorAll('tr[data-i]').forEach(tr=>tr.onclick=()=>showTxDetail(list[+tr.dataset.i].t));
 }
 
 // édition de l'en-tête (date / lieu / type)
@@ -5234,9 +5251,9 @@ async function bootData(preloaded){
   renderAll();
   // Après le rendu seulement : l'écran ciblé et ses filtres doivent exister pour être atteints.
   applyDeepLink();
-  // Synchro bancaire : range les lignes arrivées depuis la dernière visite, puis traite un
-  // éventuel retour de la banque (banque.html). Syndic en ligne seulement ; jamais en démo.
-  bankInit().catch(e=>console.error('synchro bancaire', e));
+  // Fait entrer les brouillons restants dans les comptes, puis lit l'état de la synchro bancaire et
+  // un éventuel retour de la banque (banque.html) — syndic en ligne seulement, jamais en démo.
+  settleDrafts().catch(e=>console.error('brouillons', e)).then(bankInit).catch(e=>console.error('synchro bancaire', e));
 }
 
 /* ----- MODE DÉMO ----- */
@@ -6694,7 +6711,7 @@ function periodReady(y){
     if(!asOf || asOf<end) reasons.push(`le dernier relevé du compte de ${lbl(a)} s'arrête ${asOf?'au '+r.asOf:'avant le 31/12'} : il en faut un qui couvre le 31/12/${y}`);
     const st=reconStatus(a); if(st && !st.ok) reasons.push(`écart de ${eur(Math.abs(st.diff))} sur le compte de ${lbl(a)}`);
   });
-  if((state.draftTx||[]).some(t=>{ const d=parseDate(t.date); return d && d.iso<=end; })) reasons.push('des lignes importées de cet exercice attendent encore leur validation');
+  if((state.draftTx||[]).some(t=>{ const d=parseDate(t.date); return d && d.iso<=end; })) reasons.push('des lignes importées de cet exercice ne sont pas entrées dans les comptes');
   return {ok:!reasons.length, reasons};
 }
 async function closePeriod(y){

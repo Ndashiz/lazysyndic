@@ -48,7 +48,7 @@ function filterRows(rows, query) {
   return limit ? out.slice(0, limit) : out;
 }
 function fakeRest(seed = {}) {
-  const db = { ls_bank_links: [], ls_transactions: [], ls_imports: [], ls_timeline: [], ls_bank_syncs: [], ls_settings: [{ id: 1 }], ...seed };
+  const db = { ls_bank_links: [], ls_transactions: [], ls_imports: [], ls_timeline: [], ls_bank_syncs: [], ls_settings: [{ id: 1 }], ls_rules: [], ls_aliases: [], ls_owners: [{ id: 'o1', short: 'Alex', name: 'Alex Martin' }, { id: 'o2', short: 'Sam', name: 'Sam Bernard' }, { id: 'o3', short: 'Lou', name: 'Lou Petit' }], ...seed };
   let n = 0;
   return {
     db,
@@ -90,8 +90,10 @@ function fakeEb() {
     sessionStatus: 'AUTHORIZED',
     calls: [],
     failTx: null,
+    failApi: null,
   };
   const eb = {
+    async application() { state.calls.push(['app']); if (state.failApi) throw state.failApi; return { active: true }; },
     async aspsps(country) { state.calls.push(['aspsps', country]); return [{ name: 'Swan', country: 'FR', psu_types: ['business'], maximum_consent_validity: 180 * 86400 }, { name: 'Qonto', country: 'FR', psu_types: ['business'] }]; },
     async startAuth(o) { state.calls.push(['auth', o]); return { url: `https://swan.example/auth?state=${o.state}` }; },
     async createSession(code) {
@@ -133,7 +135,7 @@ const request = (o = {}) => ({
 });
 const settings = { id: 1, iban_pay: 'FR76 1774 8019 0000 0000 0000 001', iban_map: { [IBAN_RES]: 'res' } };
 
-test('connexion de bout en bout : lien de la banque, code, session, première synchro en brouillon', async () => {
+test('connexion de bout en bout : lien de la banque, code, session, première synchro dans les comptes', async () => {
   const { rest, state, sync } = setup({ ls_settings: [settings], ls_bank_links: [request()] });
   await sync.tick();
   const l = rest.db.ls_bank_links[0];
@@ -155,15 +157,18 @@ test('connexion de bout en bout : lien de la banque, code, session, première sy
 
   const tx = rest.db.ls_transactions;
   assert.equal(tx.length, 4);
-  assert.ok(tx.every((t) => t.draft === true && t.high === null && t.bank_ref), 'brouillons, sans catégorie, avec référence');
+  assert.ok(tx.every((t) => t.draft === false && t.bank_ref), 'directement dans les comptes, avec référence');
+  assert.deepEqual(tx.map((t) => [t.owner, t.high, t.sub]), [
+    ['Alex', 'Charges', 'Compte de paiement'], ['Sam', 'Charges', 'Compte de paiement'], ['', 'Énergie', 'Électricité'], ['Lou', 'Charges', 'Fonds de réserve'],
+  ], 'rangés sans que personne n’ouvre l’app');
   assert.deepEqual(tx.filter((t) => t.account === 'pay').map((t) => [t.tx_date, t.tiers, t.amount]),
     [['2026-10-01', 'Alex Martin', 150], ['2026-10-01', 'Sam Bernard', 150], ['2026-10-09', 'ENGIE', -84.12]]);
-  // un relevé à valider par compte, avec le solde de la banque comme clôture
+  // un relevé par compte, avec le solde de la banque comme clôture
   const imps = rest.db.ls_imports;
   assert.equal(imps.length, 2);
   const pay = imps.find((i) => i.stmt.acct === 'pay');
-  assert.equal(pay.pending, true);
-  assert.equal(pay.cur, false);
+  assert.equal(pay.pending, false);
+  assert.equal(imps.filter((i) => i.cur).length, 1, 'une seule version actuelle');
   assert.equal(pay.stmt.source, 'bank');
   assert.equal(pay.stmt.closing, 1215.88);
   assert.equal(pay.stmt.opening, 1000, 'premier relevé du compte : ouverture = solde − mouvements');
@@ -173,11 +178,15 @@ test('connexion de bout en bout : lien de la banque, code, session, première sy
   assert.equal(new Set(imps.map((i) => i.v)).size, 2, 'deux numéros de relevé distincts');
   assert.ok(tx.filter((t) => t.account === 'pay').every((t) => t.import_v === pay.v));
   assert.equal(rest.db.ls_timeline.length, 2);
+  const st = rest.db.ls_settings[0];
+  assert.deepEqual([st.opening_pay, st.iban_res], [1000, 'FR76 1774 8019 0000 0000 0000 002'], 'ouverture et IBAN manquants repris du relevé');
+  assert.deepEqual(st.recon.pay, { closing: 1215.88, asOf: '26/10/26', from: '01/10/26' }, 'clôture de rapprochement');
+  assert.equal(st.recon.res.closing, 871.14);
   assert.equal(l.last_sync.added.pay, 3);
   assert.ok(l.last_ok_at);
 });
 
-test('les synchros suivantes : rien en double, le nouveau rejoint le relevé encore à valider', async () => {
+test('les synchros suivantes : rien en double, le nouveau arrive dans son propre relevé', async () => {
   const { rest, state, sync, at } = setup({ ls_settings: [settings], ls_bank_links: [request({ status: 'code_received', code: 'good-code' })] });
   await sync.tick();
   assert.equal(rest.db.ls_transactions.length, 4);
@@ -191,10 +200,13 @@ test('les synchros suivantes : rien en double, le nouveau rejoint le relevé enc
   const pay = rest.db.ls_transactions.filter((t) => t.account === 'pay');
   assert.equal(pay.length, 4);
   assert.equal(pay[3].tiers, 'Account subscription');
-  assert.equal(pay[3].import_v, v, 'même relevé tant qu’il n’est pas validé');
-  const imp = rest.db.ls_imports.find((i) => i.v === v);
+  assert.equal(pay[3].draft, false);
+  assert.deepEqual([pay[3].high, pay[3].sub], ['Frais ACP', 'Banque']);
+  const imp = rest.db.ls_imports.find((i) => i.v === pay[3].import_v);
+  assert.ok(imp.v > v);
   assert.equal(imp.stmt.closing, 1209.88);
-  assert.equal(imp.meta, '4 transaction(s) — en attente de validation');
+  assert.equal(imp.meta, '1 transaction(s)');
+  assert.equal(rest.db.ls_settings[0].recon.pay.closing, 1209.88);
   // compte vide : les 89 derniers jours ; ensuite la dernière synchro moins 5 jours
   assert.deepEqual(state.calls.filter((c) => c[0] === 'tx' && c[1] === 'u-pay').map((c) => c[2]), ['2026-07-29', '2026-10-21']);
 });
@@ -218,27 +230,67 @@ test('les lignes déjà importées par relevé PDF/CSV ne reviennent pas ; un m�
   assert.equal(rest.db.ls_bank_links[0].last_sync.matched, 1);
 });
 
-test('un relevé validé est clos : la synchro suivante en ouvre un nouveau', async () => {
-  const { rest, state, sync, at } = setup({ ls_settings: [settings], ls_bank_links: [request({ status: 'code_received', code: 'good-code' })] });
+test('les brouillons laissés par la version précédente entrent dans les comptes au démarrage', async () => {
+  const d = (id, o) => ({ id, tx_date: '2026-10-02', tiers: 'ENGIE', note: '', amount: -10, account: 'pay', high: null, sub: '', owner: '', draft: true, deleted_at: null, import_v: 5, bank_ref: id, ...o });
+  const { rest, sync } = setup({
+    ls_settings: [{ ...settings, recon: { pay: { closing: 1, asOf: '01/09/26' }, res: { closing: 9, asOf: '20/10/26' } } }],
+    ls_periods: [{ starts: '2025-01-01', ends: '2025-12-31', closed_at: '2026-02-01' }],
+    ls_transactions: [
+      d('A'), d('B', { high: 'Entretien', sub: 'Nettoyage' }), d('C', { tx_date: '2025-12-30' }),
+      d('D', { account: 'res', amount: 50, tiers: 'Lou Petit', import_v: 6 }), d('T', { deleted_at: '2026-10-03' }),
+    ],
+    ls_imports: [
+      { id: 'i5', v: 5, pending: true, cur: false, stmt: { acct: 'pay', closing: 500, asOf: '03/10/26', from: '01/10/26' } },
+      { id: 'i6', v: 6, pending: true, cur: false, stmt: { acct: 'res', closing: 60, asOf: '03/10/26' } },
+    ],
+  });
   await sync.tick();
-  const first = rest.db.ls_imports.find((i) => i.stmt.acct === 'pay');
-  first.pending = false; first.cur = true;
-  rest.db.ls_transactions.filter((t) => t.import_v === first.v).forEach((t) => { t.draft = false; });
-  state.tx['u-pay'].push(bankTx('2026-10-28', '150.00', 'CRDT', 'Lou Petit', 'Provision', 'P5'));
-  at(NOW + 9 * 3600e3);
-  await sync.tick();
-  const second = rest.db.ls_imports.filter((i) => i.stmt.acct === 'pay').find((i) => i.pending);
-  assert.ok(second && second.v > Math.max(...rest.db.ls_imports.map((i) => i.v).filter((v) => v !== second.v)));
-  assert.deepEqual(rest.db.ls_transactions.filter((t) => t.import_v === second.v).map((t) => t.tiers), ['Lou Petit']);
+  const by = Object.fromEntries(rest.db.ls_transactions.map((t) => [t.id, t]));
+  assert.deepEqual([by.A.draft, by.A.high], [false, 'Énergie'], 'rangé puis entré, même sans connexion active');
+  assert.deepEqual([by.B.draft, by.B.high, by.B.sub], [false, 'Entretien', 'Nettoyage'], 'la catégorie choisie est gardée');
+  assert.equal(by.C.draft, true, 'exercice clôturé : la base refuserait');
+  assert.deepEqual([by.D.draft, by.D.owner], [false, 'Lou']);
+  assert.equal(by.T.draft, true, 'la corbeille n’est pas touchée');
+  assert.ok(rest.db.ls_imports.every((i) => i.pending === false));
+  assert.equal(rest.db.ls_settings[0].recon.pay.closing, 500);
+  assert.equal(rest.db.ls_settings[0].recon.res.closing, 9, 'une clôture plus ancienne ne remplace pas la plus récente');
 });
 
-test('un relevé synchronisé puis écarté ne revient pas', async () => {
+test('règles illisibles : la synchro échoue au lieu d’écrire des lignes mal rangées', async () => {
+  const { rest, sync } = setup({ ls_settings: [settings], ls_rules: undefined, ls_bank_links: [request({ status: 'code_received', code: 'good-code' })] });
+  await sync.tick();
+  assert.equal(rest.db.ls_transactions.length, 0);
+  assert.match(rest.db.ls_bank_links[0].error, /ls_rules/);
+});
+
+test('Enable Banking muet : noté après deux échecs, effacé au retour, et la synchro ratée reprend aussitôt', async () => {
+  const { rest, state, sync, at } = setup({ ls_settings: [settings], ls_bank_links: [request({ status: 'code_received', code: 'good-code' })] });
+  await sync.tick();
+  const l = rest.db.ls_bank_links[0], min = 60e3, asked = () => state.calls.filter((c) => c[0] === 'app').length;
+  state.failApi = new Error('fetch failed');
+  state.failTx = new Error('fetch failed');
+  const t0 = NOW + 8 * 3600e3;
+  at(t0); await sync.tick();
+  assert.equal(l.last_sync.api, null, 'un seul échec : pas encore une panne');
+  assert.match(l.error, /fetch failed/);
+  at(t0 + min); await sync.tick();
+  assert.equal(asked(), 1, 'un contrôle par quart d’heure, pas un par passage');
+  at(t0 + 15 * min); await sync.tick();
+  assert.deepEqual(l.last_sync.api, { down_since: new Date(t0).toISOString(), error: 'fetch failed' });
+  state.failApi = null; state.failTx = null;
+  at(t0 + 30 * min); await sync.tick();
+  assert.equal(l.last_sync.api, null);
+  assert.equal(l.error, null, 'reprise sans attendre 8 h');
+  assert.equal(l.last_ok_at, new Date(t0 + 30 * min).toISOString());
+});
+
+test('un mouvement synchronisé puis supprimé ne revient pas', async () => {
   const { rest, state, sync, at } = setup({ ls_settings: [settings], ls_bank_links: [request({ status: 'code_received', code: 'good-code' })] });
   state.tx['u-pay'].push(bankTx('2026-10-24', '20.00', 'DBIT', 'Minimax', 'Entretien', 'P6'));   // dans le recouvrement
   await sync.tick();
   const v = rest.db.ls_imports.find((i) => i.stmt.acct === 'pay').v;
   assert.equal(rest.db.ls_transactions.filter((t) => t.import_v === v).length, 4);
-  // « Écarter » dans l'app : les brouillons et la fiche sont supprimés pour de bon
+  // corbeille vidée : les lignes n'existent plus du tout
   rest.db.ls_transactions = rest.db.ls_transactions.filter((t) => t.import_v !== v);
   rest.db.ls_imports = rest.db.ls_imports.filter((i) => i.v !== v);
   rest.db.ls_bank_links[0].sync_requested_at = new Date(NOW + 60e3).toISOString();

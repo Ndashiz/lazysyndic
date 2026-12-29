@@ -292,9 +292,13 @@ const dayFr = (iso) => { const m = String(iso || '').match(/^(\d{4})-(\d{2})-(\d
 /**
  * Avis sur la synchro bancaire (ls_bank_links, du plus récent au plus ancien) :
  *  - connexion active qui expire dans moins de 14 jours → la renouveler ;
- *  - connexion active en échec depuis plus de 36 h → regarder l'erreur ;
- *  - dernière connexion expirée, sans connexion active ni demande en cours → la synchro est arrêtée.
- * Une connexion déconnectée volontairement (revoked) ou remplacée ne dit rien.
+ *  - Enable Banking ne répond plus (last_sync.api, posé par banksync.js checkApi) → la synchro est coupée ;
+ *  - sinon, connexion active sans synchro réussie depuis plus de 20 h → regarder l'erreur ;
+ *  - dernière connexion expirée ou coupée par la banque, sans connexion active ni demande en cours
+ *    → la synchro est arrêtée.
+ * Une connexion déconnectée volontairement (revoked, sans erreur) ou remplacée ne dit rien.
+ * L'identifiant porte le début de la panne : Jarvis ne garde qu'une alerte par identifiant, une
+ * deuxième panne doit en créer une autre. app.js bankProblem suit les mêmes règles.
  */
 export function bankAlerts(links, now = new Date()) {
   const list = Array.isArray(links) ? links : [];
@@ -311,20 +315,30 @@ export function bankAlerts(links, now = new Date()) {
         dueDate: String(active.valid_until).slice(0, 10),
       });
     }
-    // Une erreur passagère se rattrape à la synchro suivante : on ne parle qu'au-delà de 36 h
-    // sans synchro réussie (depuis la mise en service, si aucune n'a jamais réussi).
+    const api = active.last_sync && active.last_sync.api;
+    // Deux synchros de suite manquées (elles ont lieu toutes les 8 h) : ce n'est plus passager.
     const okAt = Date.parse(active.last_ok_at || active.created_at || '');
-    if (active.error && Number.isFinite(okAt) && t - okAt > 36 * 3600000) {
-      out.push({ id: `bank-error-${active.id}`, kind: 'notice', title: 'Synchro bancaire en échec', detail: String(active.error).slice(0, 300) });
+    if (api && api.down_since) {
+      out.push({
+        id: `bank-api-${active.id}-${api.down_since}`, kind: 'notice',
+        title: `Enable Banking ne répond plus depuis le ${dayFr(api.down_since)}`,
+        detail: `Plus aucun mouvement n’arrive dans LazySyndic tant que la liaison est coupée. ${String(api.error || '')}`.trim().slice(0, 300),
+      });
+    } else if (active.error && Number.isFinite(okAt) && t - okAt > 20 * 3600000) {
+      const since = new Date(okAt).toISOString();
+      out.push({
+        id: `bank-error-${active.id}-${since}`, kind: 'notice',
+        title: `Synchro bancaire en échec depuis le ${dayFr(since)}`, detail: String(active.error).slice(0, 300),
+      });
     }
     return out;
   }
   const pending = list.some((l) => ['requested', 'auth_ready', 'code_received'].includes(l.status));
   const latest = list.find((l) => l.status !== 'error' && l.status !== 'requested' && l.status !== 'auth_ready');
-  if (!pending && latest && latest.status === 'expired') {
+  if (!pending && latest && (latest.status === 'expired' || (latest.status === 'revoked' && latest.error))) {
     return [{
       id: `bank-expired-${latest.id}`, kind: 'notice',
-      title: `Synchro bancaire arrêtée — connexion ${latest.aspsp_name || ''} expirée`.replace(/\s+—/, ' —').trim(),
+      title: `Synchro bancaire arrêtée — connexion ${latest.aspsp_name || ''} ${latest.status === 'expired' ? 'expirée' : 'coupée par la banque'}`.replace(/\s+—/, ' —').trim(),
       detail: 'Reconnectez la banque dans LazySyndic › Import › Synchronisation bancaire.',
     }];
   }

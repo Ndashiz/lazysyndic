@@ -60,6 +60,7 @@ export function createEnableBanking({ appId, privateKey, baseUrl = EB_BASE_URL, 
     const url = `${baseUrl.replace(/\/$/, '')}${path}${qs ? `?${qs}` : ''}`;
     const res = await f(url, {
       method,
+      signal: AbortSignal.timeout(60_000),   // un service qui pend doit échouer, pas bloquer la synchro
       headers: { authorization: `Bearer ${token()}`, ...(body ? { 'content-type': 'application/json' } : {}) },
       ...(body ? { body: JSON.stringify(body) } : {}),
     });

@@ -350,15 +350,21 @@ test('bankAlerts : renouveler avant échéance, échec qui dure, synchro arrêt�
   assert.equal(renew[0].kind, 'notice');
   assert.equal(renew[0].dueDate, '2026-11-05');
   assert.match(renew[0].title, /reconnecter Swan avant le 05\/11\/2026/);
-  // erreur passagère (dernière réussite il y a 10 h) : rien ; au-delà de 36 h : un avis
+  // erreur passagère (dernière réussite il y a 10 h) : rien ; au-delà de 20 h : un avis
   assert.deepEqual(bankAlerts([{ id: 'a', status: 'active', valid_until: iso(60 * day), error: 'HTTP 503', last_ok_at: iso(-10 * 3600000), created_at: iso(-30 * day) }], now), []);
   const err = bankAlerts([{ id: 'a', status: 'active', valid_until: iso(60 * day), error: 'HTTP 503', last_ok_at: iso(-2 * day), created_at: iso(-30 * day) }], now);
-  assert.deepEqual(err.map((a) => a.id), ['bank-error-a']);
+  assert.deepEqual(err.map((a) => a.id), ['bank-error-a-2026-10-24T10:00:00.000Z']);
+  // Enable Banking muet : prévenu tout de suite, une seule fois, et une autre panne aura un autre id
+  const down = bankAlerts([{ id: 'a', status: 'active', valid_until: iso(60 * day), error: 'x', last_ok_at: iso(-2 * day), last_sync: { api: { down_since: iso(-1800000), error: 'fetch failed' } } }], now);
+  assert.deepEqual(down.map((a) => a.id), ['bank-api-a-2026-10-26T09:30:00.000Z']);
+  assert.match(down[0].title, /Enable Banking ne répond plus depuis le 26\/10\/2026/);
   // expirée, rien d'actif ni en cours : la synchro est arrêtée
   assert.deepEqual(bankAlerts([{ id: 'x', status: 'expired', aspsp_name: 'Swan' }], now).map((a) => a.id), ['bank-expired-x']);
   // expirée mais une reconnexion est en cours, ou déconnectée volontairement : rien
   assert.deepEqual(bankAlerts([{ id: 'n', status: 'auth_ready' }, { id: 'x', status: 'expired' }], now), []);
   assert.deepEqual(bankAlerts([{ id: 'r', status: 'revoked' }], now), []);
+  // coupée par la banque (le pont y a noté l'erreur) : un avis
+  assert.match(bankAlerts([{ id: 'r', status: 'revoked', aspsp_name: 'Swan', error: 'Session REVOKED' }], now)[0].title, /Swan coupée par la banque/);
   // branchée dans buildAlerts
   assert.ok(buildAlerts({ owners: [], transactions: [], bankLinks: [{ id: 'x', status: 'expired' }] }, { now }).some((a) => a.id === 'bank-expired-x'));
 });

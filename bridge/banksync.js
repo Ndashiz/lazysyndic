@@ -10,8 +10,13 @@
 //   pont     : toutes les `syncHours`, ou quand l'app pose sync_requested_at → synchro
 //   app      : « Déconnecter »              → status 'revoke_requested' → pont : DELETE /sessions → 'revoked'
 //
-// Les mouvements arrivent en brouillon dans un relevé « à valider » par compte (ls_imports
-// pending, stmt.source = 'bank') : rien n'entre dans les soldes sans la validation du syndic.
+// Les mouvements entrent directement dans les comptes, déjà rangés (classify.js) : personne ne les
+// valide. Le syndic les relit et les corrige quand il veut, en pratique en préparant l'AG. Chaque
+// synchro qui apporte du neuf laisse un relevé par compte (ls_imports, stmt.source = 'bank').
+//
+// À part des synchros, `checkApi` appelle Enable Banking toutes les 15 minutes (GET /application,
+// qui n'interroge pas la banque et n'entame donc pas ses 4 lectures par jour). Une panne se note
+// dans last_sync.api : l'app et Jarvis préviennent à partir de là.
 
 import {
   isoDay, addDays, dispDate, normIban, mapBankTx, assignRefs, dedupe, syncFrom, pickBalance,
@@ -19,12 +24,17 @@ import {
   LOOSE_DAYS, DEFAULT_HISTORY_DAYS,
 } from './bank.js';
 import { EnableBankingError } from './enablebanking.js';
+import { classify } from './classify.js';
 
 const WORKING = ['requested', 'code_received', 'active', 'revoke_requested'];
+const API_CHECK_MS = 15 * 60 * 1000;
 const STALE_MS = 15 * 60 * 1000;           // une demande ou un code plus vieux est abandonné
 const acctLabel = (a) => (a === 'res' ? 'compte de réserve' : 'compte de paiement');
 const round2 = (n) => Math.round(n * 100) / 100;
 const fmtIban = (s) => normIban(s).replace(/(.{4})(?=.)/g, '$1 ');
+const inPeriods = (periods, d) => (periods || []).some((p) => p && p.starts && p.ends && d >= String(p.starts).slice(0, 10) && d <= String(p.ends).slice(0, 10));
+/** 'DD/MM/YY' (ls_imports.stmt) → 'YYYY-MM-DD', '' si illisible. */
+const isoOf = (disp) => { const m = String(disp || '').match(/^(\d{2})\/(\d{2})\/(\d{2}|\d{4})$/); return m ? `${m[3].length === 2 ? '20' : ''}${m[3]}-${m[2]}-${m[1]}` : ''; };
 const short = (e) => String(e?.message || e).slice(0, 400);
 
 /**
@@ -32,7 +42,9 @@ const short = (e) => String(e?.message || e).slice(0, 400);
  */
 export function createBankSync({ rest, eb, log = console, syncHours = 8, redirectAllow = [], now = () => Date.now() }) {
   let running = null;
-  let quietUntil = 0, quietHistoryUntil = 0;
+  let quietUntil = 0, quietHistoryUntil = 0, quietDraftsUntil = 0;
+  let apiCheckedAt = 0, apiFails = 0, apiFirstFail = 0;
+  let settled = false;
   // « Synchroniser maintenant » posé depuis l'app après la dernière synchro
   const manualAsked = (l) => !!l.sync_requested_at && Date.parse(l.sync_requested_at) > (l.last_sync_at ? Date.parse(l.last_sync_at) : 0);
   const stamp = () => new Date(now()).toISOString();
@@ -50,9 +62,15 @@ export function createBankSync({ rest, eb, log = console, syncHours = 8, redirec
         if (now() > quietUntil) { log.error('bank: ls_bank_links illisible —', short(e)); quietUntil = now() + 3600e3; }
         return [];
       }
+      if (!settled) {
+        // les relevés laissés « à valider » par la version précédente
+        try { await settleDrafts(await loadContext()); settled = true; }
+        catch (e) { if (now() > quietDraftsUntil) { log.error('bank: brouillons non repris —', short(e)); quietDraftsUntil = now() + 3600e3; } }
+      }
+      const back = await checkApi(links.filter((l) => l.status === 'active'));
       const out = [];
       for (const link of links) {
-        try { out.push(await step(link, { force })); }
+        try { out.push(await step(link, { force, retry: back && !!link.error })); }
         catch (e) { log.error(`bank: connexion ${link.id} (${link.status}) —`, short(e)); out.push({ id: link.id, error: short(e) }); }
       }
       return out;
@@ -60,7 +78,7 @@ export function createBankSync({ rest, eb, log = console, syncHours = 8, redirec
     return running;
   }
 
-  async function step(link, { force }) {
+  async function step(link, { force, retry = false }) {
     switch (link.status) {
       case 'requested': return startAuth(link);
       case 'code_received': return exchange(link);
@@ -70,10 +88,41 @@ export function createBankSync({ rest, eb, log = console, syncHours = 8, redirec
           await patchLink(link.id, { status: 'expired', error: 'Le consentement donné à la banque est arrivé à échéance : reconnectez la banque.' });
           return { id: link.id, status: 'expired' };
         }
-        if (!force && !syncDue(link, now(), syncHours)) return { id: link.id, status: 'idle' };
+        if (!force && !retry && !syncDue(link, now(), syncHours)) return { id: link.id, status: 'idle' };
         return syncLink(link, force ? 'cli' : manualAsked(link) ? 'manual' : 'auto');
       default: return { id: link.id, status: link.status };
     }
+  }
+
+  /**
+   * Enable Banking répond-il ? Deux échecs de suite (un quart d'heure) avant de parler de panne.
+   * Renvoie true quand le service vient de revenir : une synchro qui avait échoué est reprise tout
+   * de suite, sans attendre la prochaine échéance.
+   */
+  async function checkApi(active) {
+    if (!active.length || now() - apiCheckedAt < API_CHECK_MS) return false;
+    apiCheckedAt = now();
+    const down = active.some((l) => l.last_sync && l.last_sync.api);
+    const note = async (api) => {
+      for (const l of active) {
+        l.last_sync = { ...(l.last_sync || {}), api };
+        await patchLink(l.id, { last_sync: l.last_sync }).catch((e) => log.error('bank: état d’Enable Banking non noté —', short(e)));
+      }
+    };
+    try {
+      const app = await eb.application();
+      if (app && app.active === false) throw new Error('application désactivée chez Enable Banking');
+    } catch (e) {
+      if (!apiFails++) apiFirstFail = now();
+      log.error('bank: Enable Banking ne répond pas —', short(e));
+      if (apiFails >= 2 && !down) await note({ down_since: new Date(apiFirstFail).toISOString(), error: short(e) });
+      return false;
+    }
+    apiFails = 0;
+    if (!down) return false;
+    await note(null);
+    log.log('bank: Enable Banking répond de nouveau');
+    return true;
   }
 
   async function fail(link, message) {
@@ -171,14 +220,16 @@ export function createBankSync({ rest, eb, log = console, syncHours = 8, redirec
     const today = isoDay(now());
     const seen = { ...(link.seen || {}) };
     const accounts = (link.accounts || []).map((a) => ({ ...a }));
-    const result = { at: stamp(), added: {}, known: 0, matched: 0, warnings: [] };
+    const result = { at: stamp(), added: {}, known: 0, matched: 0, warnings: [], api: (link.last_sync && link.last_sync.api) || null };
     try {
-      // Exercices clôturés (ls_periods, s'il existe) : la base y refuse toute validation.
+      // Exercices clôturés (ls_periods, s'il existe) : la base y refuse toute écriture.
       const closed = await rest.select('ls_periods', 'select=starts,ends&closed_at=not.is.null').catch(() => []);
+      const ctx = await loadContext();
+      await settleDrafts(ctx);
       for (const a of accounts) {
         const acct = effectiveAcct(a, link.acct_map || {});
         if (!acct) continue;
-        const r = await syncAccount(link, a, acct, today, seen, closed);
+        const r = await syncAccount(link, a, acct, today, seen, closed, ctx);
         result.added[acct] = (result.added[acct] || 0) + r.added;
         result.known += r.known;
         result.matched += r.matched;
@@ -201,14 +252,14 @@ export function createBankSync({ rest, eb, log = console, syncHours = 8, redirec
       log.error('bank: synchro en échec —', result.error);
       return { id: link.id, status: 'active', ...result };
     }
-    await patchLink(link.id, { accounts, seen: trimSeen(seen, today), last_sync_at: result.at, last_ok_at: result.at, last_sync: result, error: null });
+    await patchLink(link.id, { accounts, seen: trimSeen(seen, today), last_sync_at: result.at, last_ok_at: result.at, last_sync: { ...result, api: null }, error: null });
     await logSync(link, cause, result, accounts);
     const n = Object.values(result.added).reduce((x, y) => x + y, 0);
     log.log(`bank: synchro faite — ${n} nouveau(x) mouvement(s), ${result.known + result.matched} déjà connu(s)`);
     return { id: link.id, status: 'active', ...result };
   }
 
-  async function syncAccount(link, a, acct, today, seen, closed = []) {
+  async function syncAccount(link, a, acct, today, seen, closed, ctx) {
     let latest = null;
     if (!a.synced_to) {
       const r = await rest.select('ls_transactions', `select=tx_date&account=eq.${acct}&deleted_at=is.null&order=tx_date.desc&limit=1`);
@@ -233,10 +284,9 @@ export function createBankSync({ rest, eb, log = console, syncHours = 8, redirec
     for (const k of Object.keys(seen)) if (k.startsWith(`${acct}:`)) knownRefs.add(k.slice(acct.length + 1));
     const dd = dedupe(rows, { knownRefs, loose: existing.filter((r) => !r.bank_ref && !r.deleted_at) });
     const { known, matched } = dd;
-    // Un mouvement daté d'un exercice clôturé ne pourrait jamais être validé, et bloquerait la
-    // validation de tout son relevé : il est écarté, et le syndic prévenu.
-    const inClosed = (d) => (closed || []).some((p) => p && p.starts && p.ends && d >= String(p.starts).slice(0, 10) && d <= String(p.ends).slice(0, 10));
-    const fresh = dd.fresh.filter((r) => !inClosed(r.tx_date));
+    // La base refuse un mouvement daté d'un exercice clôturé, et avec lui tout l'envoi : il est
+    // écarté, et le syndic prévenu.
+    const fresh = dd.fresh.filter((r) => !inPeriods(closed, r.tx_date));
     const blocked = dd.fresh.length - fresh.length;
     if (blocked) warning = `${acctLabel(acct)} : ${blocked} mouvement(s) daté(s) d’un exercice clôturé, non importé(s) — à saisir à la main si l’exercice est rouvert.`;
 
@@ -244,30 +294,22 @@ export function createBankSync({ rest, eb, log = console, syncHours = 8, redirec
     try { balance = pickBalance(await eb.balances(a.uid)); }
     catch (e) { warning = warning || `${acctLabel(acct)} : solde illisible (${short(e)}).`; }
 
-    const open = await openBankImport(acct);
     if (fresh.length) {
-      const v = open ? open.v : await nextImportV();
+      const v = await nextImportV();
       await rest.insert('ls_transactions', fresh.map((r) => ({
-        tx_date: r.tx_date, tiers: r.tiers, note: r.note, amount: r.amount, account: acct,
-        high: null, sub: '', owner: '', flag: false, comment: '', draft: true, import_v: v, bank_ref: r.bank_ref,
+        tx_date: r.tx_date, note: r.note, amount: r.amount, account: acct, ...classify({ ...r, account: acct }, ctx),
+        flag: false, comment: '', draft: false, import_v: v, bank_ref: r.bank_ref,
       })));
-      await saveImport(open, v, link, a, acct, balance, today);
+      await saveImport(v, link, a, acct, balance, today, ctx);
       await rest.insert('ls_timeline', {
         event_date: today, kind: 'import', title: `Synchro bancaire — ${acctLabel(acct)}`,
-        description: `${fresh.length} mouvement(s) ajouté(s) au relevé v${v}, à valider dans Import.`,
+        description: `${fresh.length} mouvement(s) entré(s) dans les comptes (relevé v${v}).`,
       }).catch(() => {});
-    } else if (open) {
-      await saveImport(open, open.v, link, a, acct, balance, today);   // seul le solde a pu bouger
     }
     for (const r of rows) seen[`${acct}:${r.bank_ref}`] = r.tx_date;
     a.synced_to = today;
     a.balance = balance;
     return { added: fresh.length, known, matched, warning };
-  }
-
-  async function openBankImport(acct) {
-    const r = await rest.select('ls_imports', `select=id,v,stmt&pending=eq.true&stmt->>source=eq.bank&stmt->>acct=eq.${acct}&order=v.desc&limit=1`);
-    return r[0] || null;
   }
 
   async function nextImportV() {
@@ -278,31 +320,79 @@ export function createBankSync({ rest, eb, log = console, syncHours = 8, redirec
     return Math.max(Number(imp[0]?.v) || 0, Number(tx[0]?.import_v) || 0) + 1;
   }
 
-  /**
-   * La fiche du relevé (ls_imports) : période, IBAN, titulaire, et le solde de la banque comme
-   * clôture — l'app le rapproche du solde calculé à la validation. Le solde d'ouverture n'est
-   * déduit que si le compte n'a aucune autre ligne (premier relevé du compte).
-   */
-  async function saveImport(open, v, link, a, acct, balance, today) {
-    const rows = await rest.select('ls_transactions', `select=tx_date,amount&import_v=eq.${v}&deleted_at=is.null&draft=eq.true`);
+  /** Ce qu'il faut pour ranger un mouvement comme l'app : règles, alias, copropriétaires, réglages.
+   *  Illisible = la synchro échoue et sera reprise : mieux vaut attendre que tout laisser à trier. */
+  async function loadContext() {
+    const [rules, aliases, owners, settingsRows] = await Promise.all([
+      rest.select('ls_rules', 'select=label,high,sub,sort&order=sort.asc'),
+      rest.select('ls_aliases', 'select=label,entity,sort&order=sort.asc'),
+      rest.select('ls_owners', 'select=*&order=sort.asc'),
+      rest.select('ls_settings', 'select=*&id=eq.1'),
+    ]);
+    const settings = settingsRows[0] || {};
+    return { rules, aliases, owners, settings, ownerRules: settings.owner_rules || {} };
+  }
+
+  /** Ce qu'un relevé annonce s'applique aux comptes : ouverture et IBAN s'ils manquent, et la
+   *  clôture à laquelle l'app compare le solde calculé (jamais une clôture plus ancienne). */
+  async function applyStmt(stmt, ctx) {
+    const { settings } = ctx, res = stmt.acct === 'res', patch = {};
+    const kOpen = res ? 'opening_res' : 'opening_pay', kIban = res ? 'iban_res' : 'iban_pay';
+    if (stmt.opening != null && !Number(settings[kOpen])) patch[kOpen] = stmt.opening;
+    if (stmt.iban && !settings[kIban]) patch[kIban] = stmt.iban;
+    const prev = (settings.recon || {})[stmt.acct];
+    if (stmt.closing != null && (!prev || isoOf(stmt.asOf) >= isoOf(prev.asOf))) {
+      patch.recon = { ...(settings.recon || {}), [stmt.acct]: { closing: stmt.closing, asOf: stmt.asOf, from: stmt.from } };
+    }
+    if (!Object.keys(patch).length) return;
+    await rest.update('ls_settings', 'id=eq.1', patch);
+    Object.assign(settings, patch);
+  }
+
+  /** La fiche du relevé (ls_imports) : période, IBAN, titulaire, solde de la banque comme clôture.
+   *  L'ouverture n'est déduite que si le compte n'a aucune autre ligne (premier relevé). */
+  async function saveImport(v, link, a, acct, balance, today, ctx) {
+    const rows = await rest.select('ls_transactions', `select=tx_date,amount&import_v=eq.${v}&deleted_at=is.null`);
     const dates = rows.map((r) => String(r.tx_date).slice(0, 10)).sort();
     const total = rows.reduce((s, r) => s + Math.round(Number(r.amount) * 100), 0) / 100;
     const others = await rest.select('ls_transactions',
       `select=id&account=eq.${acct}&deleted_at=is.null&or=(import_v.is.null,import_v.neq.${v})&limit=1`);
-    const prevStmt = (open && open.stmt) || {};
     const stmt = {
-      ...prevStmt,
       acct, source: 'bank', aspsp: link.aspsp_name,
-      iban: a.iban ? fmtIban(a.iban) : (prevStmt.iban || null),
-      holder: a.name || prevStmt.holder || null,
-      from: dates.length ? dispDate(dates[0]) : (prevStmt.from || ''),
+      iban: a.iban ? fmtIban(a.iban) : null,
+      holder: a.name || null,
+      from: dates.length ? dispDate(dates[0]) : '',
       asOf: dispDate((balance && balance.date) || today),
-      closing: balance ? balance.amount : (prevStmt.closing ?? null),
+      closing: balance ? balance.amount : null,
       opening: balance && !others.length ? round2(balance.amount - total) : null,
     };
-    const meta = `${rows.length} transaction(s) — en attente de validation`;
-    if (open) await rest.update('ls_imports', `id=eq.${open.id}`, { stmt, meta });
-    else await rest.insert('ls_imports', { v, label: `Synchro ${link.aspsp_name} — ${acctLabel(acct)}`, meta, cur: false, pending: true, stmt });
+    await rest.update('ls_imports', 'cur=eq.true', { cur: false });
+    await rest.insert('ls_imports', { v, label: `Synchro ${link.aspsp_name} — ${acctLabel(acct)}`, meta: `${rows.length} transaction(s)`, cur: true, pending: false, stmt });
+    await applyStmt(stmt, ctx);
+  }
+
+  /**
+   * Les mouvements encore en brouillon (relevés « à valider » d'avant, ou fichier déposé depuis une
+   * page restée ouverte sur l'ancienne version) entrent dans les comptes, dans l'ordre des relevés.
+   * Une catégorie déjà choisie est gardée. Ceux d'un exercice clôturé restent de côté : la base les
+   * refuse, l'app les montre.
+   */
+  async function settleDrafts(ctx) {
+    const drafts = await rest.select('ls_transactions', 'select=id,tx_date,tiers,note,amount,account,high,owner,import_v&draft=eq.true&deleted_at=is.null&order=import_v.asc');
+    if (!drafts.length) return 0;
+    const closed = await rest.select('ls_periods', 'select=starts,ends&closed_at=not.is.null').catch(() => []);
+    const free = drafts.filter((t) => !inPeriods(closed, String(t.tx_date).slice(0, 10)));
+    for (const t of free) {
+      await rest.update('ls_transactions', `id=eq.${t.id}`, { ...(t.high ? {} : classify(t, ctx)), draft: false });
+    }
+    for (const v of new Set(free.map((t) => t.import_v).filter((x) => x != null))) {
+      const [imp] = await rest.select('ls_imports', `select=id,stmt&v=eq.${v}&limit=1`);
+      if (!imp) continue;
+      await rest.update('ls_imports', `id=eq.${imp.id}`, { pending: false, meta: `${free.filter((t) => t.import_v === v).length} transaction(s)` });
+      if (imp.stmt && imp.stmt.acct) await applyStmt(imp.stmt, ctx);
+    }
+    if (free.length) log.log(`bank: ${free.length} mouvement(s) en attente entrés dans les comptes`);
+    return free.length;
   }
 
   return { tick, step, syncLink };

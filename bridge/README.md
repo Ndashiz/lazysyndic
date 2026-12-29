@@ -8,7 +8,7 @@ implementing the pull contract in Jarvis's `docs/08-lazysyndic-bridge.md`.
   (server-side only, never in the browser) and serves `GET /api/jarvis/alerts`.
 - **Zero dependencies**: plain Node 22 (`http`, `fetch`, `crypto`). Nothing to `npm install`.
 - **Optional bank sync**: with an Enable Banking key, it also brings the bank's movements into
-  LazySyndic as a statement to validate — see [Bank sync](#bank-sync-enable-banking).
+  LazySyndic, straight into the accounts — see [Bank sync](#bank-sync-enable-banking).
 - **Runs on the same VPS as Jarvis**, listening on **localhost** — Jarvis calls it
   in-VPS, so the endpoint is never publicly exposed.
 
@@ -118,9 +118,8 @@ ssh ubuntu@<vps> 'sudo -u jarvis git -C /opt/lazysyndic pull --ff-only && sudo s
 ## Bank sync (Enable Banking)
 
 Optional. With `EB_APP_ID` + `EB_KEY_PATH` set, the bridge pulls the bank's movements through
-[Enable Banking](https://enablebanking.com/docs/api/reference/) and drops them into LazySyndic as a
-**statement to validate** — the same draft path as a dropped PDF/CSV, never straight into the
-balances. Off by default; nothing else in the bridge changes.
+[Enable Banking](https://enablebanking.com/docs/api/reference/) and writes them **straight into the
+accounts**: nobody validates, the syndic reviews them while preparing the general assembly. Off by default; nothing else in the bridge changes.
 
 **No new public endpoint.** The browser holds no secret and cannot reach the bridge (localhost
 only). Supabase is the mailbox between them — table `ls_bank_links` (baseline §12, syndic-only RLS):
@@ -139,13 +138,15 @@ opens nothing: every Enable Banking call is signed with an RS256 JWT (`kid` = ap
 
 **What a sync writes** (`banksync.js`, pure rules in `bank.js`):
 
-- `ls_transactions` rows with `draft = true`, `high = null` (the app runs its own rules, aliases
-  and owner detection on them when the syndic opens it — `classifyBankDrafts` → `classifyImported`,
-  the code a file import uses), and `bank_ref` = the bank's `entry_reference` / `transaction_id`
-  (fallback: a content hash, `#2` for identical twins the same day). A unique index on
-  `(account, bank_ref)` stops a double insert.
-- one pending `ls_imports` row per account (`stmt.source = 'bank'`) that grows with each sync until
-  validated; `stmt.closing` is the bank's balance, so validation reconciles against it.
+- `ls_transactions` rows with `draft = false`, already sorted by `classify.js` (port of the app's
+  `classifyImported`; `tests/classify.test.mjs` runs both on the same lines), and `bank_ref` = the
+  bank's `entry_reference` / `transaction_id` (fallback: a content hash, `#2` for identical twins the
+  same day). A unique index on `(account, bank_ref)` stops a double insert. Unreadable rules make the
+  sync fail and retry rather than write unsorted lines.
+- one `ls_imports` row per account and per sync that brought something (`stmt.source = 'bank'`);
+  `stmt.closing` is the bank's balance, copied to `ls_settings.recon` so the app reconciles against it.
+- drafts left by an earlier version (or by an app page still open on it) enter the accounts at start-up
+  and at each sync (`settleDrafts`), except those dated in a closed exercise, which the base refuses.
 - a timeline entry when something arrived.
 - one `ls_bank_syncs` row per sync, success or failure, even when nothing arrived: cause
   (`auto` / `manual` / `connect` / `cli`), added per account, already known, bank balances,
@@ -154,15 +155,22 @@ opens nothing: every Enable Banking call is signed with an RS256 JWT (`kid` = ap
   never blocks a sync.
 
 **Duplicates.** Window = last sync (else last ledger line, else 89 days) minus 5 days. Skipped: a
-known `bank_ref` (deleted rows included), a ref already seen by an earlier sync (a discarded synced
-statement does not come back), and an existing line without `bank_ref` (PDF/CSV/paste) with the same
+known `bank_ref` (deleted rows included), a ref already seen by an earlier sync (a line purged from
+the trash does not come back), and an existing line without `bank_ref` (PDF/CSV/paste) with the same
 amount within 3 days — label words decide between twins, so Sam's and Lou's equal payments stay
 apart. The app applies the same rule the other way when a file is dropped after a sync.
 
 **Limits to know.** PSD2 lets a bank cap unattended reads at 4 a day per account (`EB_SYNC_HOURS=8`
 leaves room for the button). Consent lasts at most 180 days (the bank's
-`maximum_consent_validity`); the Import card and a Jarvis notice (`bankAlerts`: renew < 14 days,
-failing > 36 h, expired) say when to reconnect.
+`maximum_consent_validity`).
+
+**When it breaks.** Every 15 minutes the bridge calls `GET /application`, which never touches the bank
+and so costs none of its 4 reads. Two failures in a row are recorded in `ls_bank_links.last_sync.api`;
+when the service is back, a failed sync is retried at once. `bankAlerts` then speaks: Enable Banking
+silent, no successful sync for 20 h, consent expired or cut by the bank, consent ending within 14 days.
+The app shows a banner on every screen (`bankProblem`, which also catches a stopped bridge). With
+`JARVIS_WEBHOOK_URL` and `JARVIS_WEBHOOK_SECRET` set, these alerts ring in Jarvis within 5 minutes,
+even with `POLL_MS=0`.
 
 ### Coverage: ask the API, not the website
 

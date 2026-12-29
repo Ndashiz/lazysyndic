@@ -1,11 +1,7 @@
 // Synchro bancaire (Enable Banking) — la partie pure : ni réseau, ni Supabase, testée dans
 // bank.test.js. Les entrées/sorties vivent dans banksync.js.
 //
-// Ce que le pont écrit est un BROUILLON de relevé, exactement comme un fichier déposé dans
-// l'écran Import : `draft = true`, rattaché à une ligne ls_imports « en attente », hors de tous
-// les soldes tant que le syndic ne l'a pas validé. La catégorie reste vide (`high` null) : c'est
-// l'app qui passe les règles, alias et copropriétaires à l'ouverture (app.js classifyBankDrafts),
-// pour qu'une ligne synchronisée soit rangée par le même code qu'une ligne importée.
+// Ce que le pont écrit entre directement dans les comptes (`draft = false`), rangé par classify.js.
 
 import crypto from 'node:crypto';
 

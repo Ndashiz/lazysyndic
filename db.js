@@ -173,10 +173,12 @@
       return data.map(mapTx);
     },
 
-    /** Le relevé rejoint le grand livre. Les lignes gardent leur id : rien n'est recréé. */
-    async confirmImport(importV){
-      const {error} = await T('ls_transactions').update({draft:false}).eq('import_v', importV).eq('draft', true);
-      if (error) throw error;
+    /** Ces brouillons rejoignent le grand livre. Les lignes gardent leur id : rien n'est recréé. */
+    async confirmImport(ids){
+      for (let i=0; i<ids.length; i+=100){
+        const {error} = await T('ls_transactions').update({draft:false}).in('id', ids.slice(i, i+100)).eq('draft', true);
+        if (error) throw error;
+      }
     },
 
     /** Jeter un relevé mal importé — ne touche que ses brouillons, jamais le grand livre. */
@@ -194,7 +196,7 @@
     async purgeOldTrash(){ const cut=new Date(Date.now()-7*86400000).toISOString(); const {error}=await T('ls_transactions').delete().not('deleted_at','is',null).lt('deleted_at',cut); if(error)throw error; },
 
     /** Le plus grand numéro de relevé en base : le pont de synchro bancaire en crée aussi, pendant
-     *  que l'app est ouverte ; deux relevés qui partagent un numéro se valideraient ensemble. */
+     *  que l'app est ouverte ; deux relevés ne doivent pas partager un numéro. */
     async maxImportV(){
       const [a, b] = await Promise.all([
         T('ls_imports').select('v').not('v','is',null).order('v',{ascending:false}).limit(1),
